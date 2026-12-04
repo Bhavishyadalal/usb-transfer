@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Relay 1.0 | USB tether file sharing. Python 3.9+, standard library only.
+"""Relay 1.1 | USB tether file sharing. Python 3.9+, standard library only.
 Run: python usb_transfer.py [--ip 192.168.x.x] [--port 8765] [--folder PATH]
 Keep USB tethering on. Use only on a trusted network: local HTTP is not encrypted.
 """
@@ -9,10 +9,13 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 CHUNK = 4 * 1024 * 1024
 MAX_FILE = 100 * 1024**3
 LOCK = threading.RLock()
+CHANGED = threading.Condition(LOCK)
+LIVE = {}
+from functools import lru_cache
 TOKEN = secrets.token_hex(16)
 FILES, NOTES, ACTIVE = {}, [], {}
 ROOT = None
@@ -22,6 +25,7 @@ PHONE_URL = ''
 HOSTS = set()
 
 # QR version 4-L, byte mode, one Reed-Solomon block, mask 0. No remote service.
+@lru_cache(maxsize=8)
 def qr_svg(s):
     data = s.encode('ascii')
     if len(data) > 78:
@@ -139,6 +143,16 @@ class Problem(Exception):
     def __init__(self,status,message): self.status=status; self.message=message
 
 
+def live_state():
+    # Keep all unfinished transfers visible, plus recent transfers from this session.
+    ids=list(dict.fromkeys(list(ACTIVE)+list(LIVE)[-200:]))
+    result=[]
+    for i in ids:
+        d=LIVE[i]; a=ACTIVE.get(i); f=FILES.get(i)
+        result.append(dict(d,offset=a['offset'] if a else d['size'] if f else 0,ready=bool(f)))
+    return result
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup(); self.connection.settimeout(90)
@@ -173,12 +187,12 @@ class Handler(BaseHTTPRequestHandler):
             u=urlsplit(self.path); p=u.path; q=parse_qs(u.query)
             if method=='GET' and p=='/': return self.send_data(200,HTML.encode(),'text/html; charset=utf-8')
             token=self.headers.get('Authorization','').removeprefix('Bearer ')
-            if method=='GET' and p.startswith(('/file/','/zip')): token=q.get('key',[''])[0]
+            if method=='GET' and p.startswith(('/file/','/zip','/live/')): token=q.get('key',[''])[0]
             if not secrets.compare_digest(token.encode(),TOKEN.encode()): raise Problem(401,'Pair using the link shown on the PC')
             if method=='GET' and p=='/api/state':
                 with LOCK:
                     SEEN[self.role]=time.monotonic()
-                    return self.reply({'peer':time.monotonic()-SEEN.get('phone' if self.role=='pc' else 'pc',-1e9)<8,'role':self.role,'files':list(FILES.values())[::-1],'notes':NOTES,'url':PHONE_URL if self.role=='pc' else '', 'qr':qr_svg(PHONE_URL) if self.role=='pc' and PHONE_URL else '', 'folder':str(ROOT) if self.role=='pc' else '', 'version':VERSION})
+                    return self.reply({'peer':time.monotonic()-SEEN.get('phone' if self.role=='pc' else 'pc',-1e9)<8,'role':self.role,'live':live_state(),'files':list(FILES.values())[::-1],'notes':NOTES,'url':PHONE_URL if self.role=='pc' else '', 'qr':qr_svg(PHONE_URL) if self.role=='pc' and PHONE_URL else '', 'folder':str(ROOT) if self.role=='pc' else '', 'version':VERSION})
             if method=='POST' and p=='/api/start':
                 o=self.obj(); name=safe_name(o.get('name','file')); size=o.get('size'); relative=str(o.get('relative',''))[:500]
                 if type(size)!=int or not 0<=size<=MAX_FILE: raise Problem(400,'File limit is 100 GiB')
@@ -188,6 +202,8 @@ class Handler(BaseHTTPRequestHandler):
                     if len(ACTIVE)>=128: raise Problem(429,'Too many unfinished transfers')
                     i=secrets.token_hex(16); (PARTIAL/(i+'.part')).touch(exist_ok=False)
                     ACTIVE[i]={'id':i,'name':name,'size':size,'offset':0,'from':self.role,'relative':relative}
+                    LIVE[i]={'id':i,'name':name,'size':size,'from':self.role,'sent':0,'status':'waiting','rate':0}
+                    CHANGED.notify_all()
                 return self.reply({'id':i,'offset':0})
             if p.startswith('/api/upload/'):
                 i=p.rsplit('/',1)[-1]
@@ -201,21 +217,22 @@ class Handler(BaseHTTPRequestHandler):
                     if not f or f['from']!=self.role: raise Problem(404,'Upload no longer exists')
                     part=PARTIAL/(i+'.part')
                     if method=='GET': return self.reply({'offset':f['offset']})
-                    if method=='DELETE': part.unlink(missing_ok=True); del ACTIVE[i]; return self.reply({'ok':True})
+                    if method=='DELETE':
+                        part.unlink(missing_ok=True); del ACTIVE[i]; LIVE[i]['cancelled']=True; CHANGED.notify_all(); return self.reply({'ok':True})
                     if method=='PUT':
                         try: offset=int(q.get('offset',['-1'])[0])
                         except ValueError: raise Problem(400,'Invalid offset')
                         if offset!=f['offset']: return self.reply({'offset':f['offset']},409)
                         if f['offset']+len(data)>f['size'] or (not data and f['size']): raise Problem(400,'Invalid chunk size')
                         with part.open('r+b') as out: out.seek(offset); out.write(data); out.truncate(offset+len(data))
-                        f['offset']+=len(data); return self.reply({'offset':f['offset']})
+                        f['offset']+=len(data); CHANGED.notify_all(); return self.reply({'offset':f['offset']})
                     if method=='POST':
                         if f['offset']!=f['size']: raise Problem(409,'Upload incomplete')
                         dest=unique_path(folder(self.role),f['name']); part.replace(dest)
                         record={k:v for k,v in f.items() if k!='offset'}; record.update(stored=dest.name,time=time.time()); FILES[i]=record
                         try: save()
                         except OSError: FILES.pop(i,None); dest.replace(part); raise
-                        del ACTIVE[i]; return self.reply(record)
+                        del ACTIVE[i]; CHANGED.notify_all(); return self.reply(record)
             if method=='POST' and p=='/api/note':
                 t=self.obj().get('text','')
                 if not isinstance(t,str) or not t.strip() or len(t)>16000: raise Problem(400,'Enter up to 16,000 characters')
@@ -225,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                 if os.name=='nt': os.startfile(str(ROOT))
                 else: subprocess.Popen(['open' if __import__('sys').platform=='darwin' else 'xdg-open',str(ROOT)])
                 return self.reply({'ok':True})
+            if method=='GET' and p.startswith('/live/'):
+                return self.live_stream(p.rsplit('/',1)[-1])
             if method=='GET' and p.startswith('/file/'):
                 with LOCK: f=FILES.get(p.rsplit('/',1)[-1])
                 if not f or not file_path(f).is_file(): raise Problem(404,'File is missing')
@@ -244,6 +263,55 @@ class Handler(BaseHTTPRequestHandler):
         except Problem as e: self.reply({'error':e.message},e.status)
         except (BrokenPipeError,ConnectionResetError,TimeoutError): pass
         except OSError: self.reply({'error':'Storage or network error. Check free space and permissions.'},500)
+    def live_stream(self,i):
+        # Open/close each partial-file read under the lock so Windows can rename
+        # the staging file atomically when the sender commits it.
+        with CHANGED:
+            d=LIVE.get(i)
+            if not d or d['from']!='pc' or self.role!='phone' or d.get('cancelled'):
+                raise Problem(404,'Transfer is no longer available')
+            if d['status']=='receiving': raise Problem(409,'Already receiving this file')
+            size=d['size']; start=0; end=size-1; code=200
+            extra={'Accept-Ranges':'bytes','Content-Disposition':"attachment; filename*=UTF-8''"+quote(d['name'],safe='')}
+            r=self.headers.get('Range')
+            if r:
+                m=re.fullmatch(r'bytes=(\d*)-(\d*)',r)
+                if m and (m[1] or m[2]) and size:
+                    if m[1]: start=int(m[1]); end=min(end,int(m[2])) if m[2] else end
+                    else: start=max(0,size-int(m[2]))
+                    if 0<=start<=end: code=206
+                if code!=206: self.headers_for(416,'application/octet-stream',0,{'Content-Range':f'bytes */{size}'}); return
+                extra['Content-Range']=f'bytes {start}-{end}/{size}'
+            d.update(status='receiving',sent=start,rate=0)
+        pos=start; tick=time.monotonic(); previous=pos; deadline=tick+120; ok=False
+        try:
+            self.headers_for(code,'application/octet-stream',end-start+1,extra)
+            while True:
+                with CHANGED:
+                    if d.get('cancelled'): break
+                    completed=FILES.get(i); active=ACTIVE.get(i)
+                    if not completed and not active: break
+                    if pos>end and (completed or size>0): ok=True; break
+                    available=size if completed else min(active['offset'],max(0,size-1))
+                    n=min(256*1024,end-pos+1,available-pos)
+                    if n<=0:
+                        if time.monotonic()>=deadline: break
+                        CHANGED.wait(timeout=.5); continue
+                    path=file_path(completed) if completed else PARTIAL/(i+'.part')
+                    with path.open('rb') as src: src.seek(pos); data=src.read(n)
+                    if len(data)!=n: break
+                self.wfile.write(data); pos+=len(data); now=time.monotonic(); deadline=now+120
+                with LOCK:
+                    d['sent']=pos
+                    if now-tick>=.4:
+                        d['rate']=int((pos-previous)/(now-tick)); tick=now; previous=pos
+            if ok: self.wfile.flush()
+        except (OSError,Problem): ok=False
+        finally:
+            with CHANGED:
+                d.update(status='sent' if ok and start==0 and pos==size else 'partial' if ok else 'interrupted',rate=0); CHANGED.notify_all()
+            self.close_connection=True
+
     def stream(self,path,name,mime,inline):
         with path.open('rb') as f:
             size=os.fstat(f.fileno()).st_size; start=0; end=size-1; code=200
@@ -269,12 +337,13 @@ class Handler(BaseHTTPRequestHandler):
 
 HTML=r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Relay — Local transfer</title><style>
 *{box-sizing:border-box}body{margin:0;background:#000;color:#f5f5f5;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:15px;line-height:1.5}main{max-width:1080px;margin:auto;padding:24px 24px 56px}header,.line,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #252525;padding-bottom:20px}.brand{font-size:26px;font-weight:850;letter-spacing:-1.5px;display:flex;align-items:center;gap:8px}.brand svg{width:28px;height:28px}.muted,small{color:#a5a5a5}.tag{border:1px solid #303030;border-radius:50px;padding:6px 12px;font-size:12px;font-weight:700}.online{color:#a6e8c2}.hero{padding:38px 0 26px}.eyebrow{text-transform:uppercase;letter-spacing:2px;font-size:11px;color:#a5a5a5;font-weight:750}h1{font-size:clamp(36px,7vw,68px);line-height:1;letter-spacing:-.065em;margin:12px 0;font-weight:850}h2{font-size:23px;letter-spacing:-.7px;margin:0 0 8px;font-weight:800}p{margin:6px 0 16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.panel{border:1px solid #292929;border-radius:22px;background:#090909;padding:22px;min-width:0}.wide{grid-column:1/-1}.pair{display:flex;gap:22px;align-items:center;flex-wrap:wrap}.qr{width:152px;height:152px;background:white;border-radius:12px;padding:5px;flex:none}.qr svg{width:100%;height:100%}.grow{flex:1;min-width:0}.url{font:13px ui-monospace,monospace;overflow-wrap:anywhere;color:#ddd}button,a.btn{font:inherit;font-size:13px;font-weight:750;border-radius:12px;border:1px solid #333;background:#151515;color:#eee;padding:10px 14px;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background .15s,transform .15s}button:hover,a.btn:hover{background:#282828}button:active,a.btn:active{transform:scale(.98)}button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid white;outline-offset:3px}button.primary{background:#f6f6f6;color:#070707;border-color:#fff}button:disabled{opacity:.4;cursor:default}.drop{border:1px dashed #444;border-radius:16px;padding:26px 12px;text-align:center;margin:16px 0;background:#101010}.drop.over{border-color:#fff;background:#202020}.drop svg,.headicon{width:26px;height:26px;stroke:currentColor;fill:none;stroke-width:1.7}.drop p{margin:4px}.entry{border-top:1px solid #262626;padding:13px 0;overflow-wrap:anywhere}.entry:last-child{padding-bottom:0}.entry .line{justify-content:space-between}.name{font-weight:750;overflow-wrap:anywhere}.meta{font-size:12px;color:#aaa}.bar{height:5px;background:#252525;border-radius:8px;overflow:hidden;margin:9px 0}.bar i{display:block;height:100%;background:#fff;transition:width .15s}.error{color:#ffaaaa}.empty{color:#888;padding:18px 0}textarea,input[type=password]{width:100%;background:#111;border:1px solid #353535;color:#fff;border-radius:12px;padding:13px;font:inherit}textarea{resize:vertical;min-height:84px}.note{white-space:pre-wrap;overflow-wrap:anywhere}.preview{max-width:100%;max-height:240px;margin-top:10px;border-radius:10px}audio{width:100%}footer{margin-top:24px;color:#858585;font-size:12px}.hide,[hidden]{display:none!important}#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#eaeaea;color:#080808;padding:12px 18px;border-radius:12px;font-weight:700;max-width:90vw;z-index:10;box-shadow:0 4px 30px #000}.tabs{display:flex;gap:8px;margin:12px 0}.tabs button[aria-pressed=true]{background:#fff;color:#000}.search{width:100%;padding:10px;background:#111;border:1px solid #333;border-radius:10px;color:#fff;font:inherit;margin-bottom:6px}@media(max-width:680px){main{padding:18px 14px 40px}.grid{grid-template-columns:1fr}.panel{padding:17px;border-radius:18px}.hero{padding:30px 0 20px}.pair{gap:14px}.qr{width:118px;height:118px}}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
-</style></head><body><main><header><div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18l-4-4m4 14H3l4 4M3 7l4 4m14 6-4-4"/></svg>relay.</div><span class="tag" id="status" role="status">Connecting</span></header><section class="hero"><div class="eyebrow">Local transfer / 01</div><h1>Files in motion.</h1><p class="muted">Keep your internet running. Move files directly between your devices.</p></section><section class="panel" id="login" hidden><h2>Pair this device</h2><p class="muted">Open the pairing link or enter the key from your PC.</p><input id="key" type="password" autocomplete="off" placeholder="Pairing key"><button class="primary" id="connect" style="margin-top:10px">Connect</button></section><div class="grid" id="app" hidden><section class="panel wide" id="pair" hidden><div class="pair"><div class="qr" id="qr"></div><div class="grow"><div class="eyebrow">Connect your phone</div><h2>Scan &amp; share</h2><p class="url" id="url"></p><div class="actions"><button id="copyurl">Copy link</button><button id="openfolder">Open save folder</button></div><small id="folder"></small></div></div></section><section class="panel"><svg class="headicon" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5"/></svg><h2>Send files</h2><p class="muted" id="sendlabel">Choose what to share.</p><div class="drop" id="drop"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 7v10M7 12h10"/></svg><p><b>Drop files here</b></p><small>or select files below</small></div><div class="actions"><button class="primary" id="choose">Choose files</button><button id="choosefolder">Choose folder</button></div><input id="files" type="file" multiple hidden><input id="dirs" type="file" webkitdirectory multiple hidden><div id="queue"></div></section><section class="panel"><svg class="headicon" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><h2>Receive files</h2><p class="muted">Files shared with this device appear here.</p><div class="tabs"><button id="in" aria-pressed="true">Received</button><button id="out" aria-pressed="false">Sent</button></div><input class="search" id="search" placeholder="Search files" aria-label="Search files"><a class="btn" id="zip" hidden>Download received ZIP</a><div id="history"></div></section><section class="panel wide"><h2>Text &amp; clipboard</h2><p class="muted">Share links, messages and snippets.</p><textarea id="note" maxlength="16000" placeholder="Paste something here…"></textarea><button class="primary" id="sendnote">Send text</button><div id="notes"></div></section></div><footer>Relay · Local HTTP, trusted network only · Keep USB tethering enabled · No cloud service</footer></main><div id="toast" role="status" hidden></div><script>
+</style></head><body><main><header><div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18l-4-4m4 14H3l4 4M3 7l4 4m14 6-4-4"/></svg>relay.</div><span class="tag" id="status" role="status">Connecting</span></header><section class="hero"><div class="eyebrow">Local transfer / 01</div><h1>Files in motion.</h1><p class="muted">Keep your internet running. Move files directly between your devices.</p></section><section class="panel" id="login" hidden><h2>Pair this device</h2><p class="muted">Open the pairing link or enter the key from your PC.</p><input id="key" type="password" autocomplete="off" placeholder="Pairing key"><button class="primary" id="connect" style="margin-top:10px">Connect</button></section><div class="grid" id="app" hidden><section class="panel wide" id="pair" hidden><div class="pair"><div class="qr" id="qr"></div><div class="grow"><div class="eyebrow">Connect your phone</div><h2>Scan &amp; share</h2><p class="url" id="url"></p><div class="actions"><button id="copyurl">Copy link</button><button id="openfolder">Open save folder</button></div><small id="folder"></small></div></div></section><section class="panel"><svg class="headicon" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5"/></svg><h2>Send files</h2><p class="muted" id="sendlabel">Choose what to share.</p><div class="drop" id="drop"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 7v10M7 12h10"/></svg><p><b>Drop files here</b></p><small>or select files below</small></div><div class="actions"><button class="primary" id="choose">Choose files</button><button id="choosefolder">Choose folder</button></div><input id="files" type="file" multiple hidden><input id="dirs" type="file" webkitdirectory multiple hidden><div id="queue"></div></section><section class="panel"><svg class="headicon" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><h2>Receive files</h2><p class="muted">Files shared with this device appear here.</p><div id="autoarea" hidden><button id="auto" aria-pressed="true">Auto receive: on</button><p class="meta">Allow automatic downloads in your browser if prompted. Keep this page open.</p></div><div class="eyebrow" style="margin-top:14px">Live transfers · both directions</div><div id="live" aria-live="off"></div><div class="tabs"><button id="in" aria-pressed="true">Received</button><button id="out" aria-pressed="false">Sent</button></div><input class="search" id="search" placeholder="Search files" aria-label="Search files"><a class="btn" id="zip" hidden>Download received ZIP</a><div id="history"></div></section><section class="panel wide"><h2>Text &amp; clipboard</h2><p class="muted">Share links, messages and snippets.</p><textarea id="note" maxlength="16000" placeholder="Paste something here…"></textarea><button class="primary" id="sendnote">Send text</button><div id="notes"></div></section></div><footer>Relay · Local HTTP, trusted network only · Keep USB tethering enabled · No cloud service</footer></main><div id="toast" role="status" hidden></div><script>
 'use strict';const $=id=>document.getElementById(id), chunk=4194304;let key='',state=null,tab='in',jobs=[],running=false,polling=false,signature='',notesSig='',toastTimer;try{key=location.hash.slice(1)||sessionStorage.getItem('relayKey')||'';if(location.hash){history.replaceState(null,'',location.pathname);sessionStorage.setItem('relayKey',key)}}catch(e){}function toast(t){$('toast').textContent=t;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,4000)}function el(tag,text,cls){const x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x}function btn(t,fn){const x=el('button',t);x.onclick=fn;return x}function size(n){let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+['B','KiB','MiB','GiB','TiB'][i]}async function api(path,method='GET',body){const h={Authorization:'Bearer '+key};if(body!==undefined&&!(body instanceof Blob)){h['Content-Type']='application/json';body=JSON.stringify(body)}const r=await fetch(path,{method,headers:h,body,cache:'no-store'});const d=await r.json();if(!r.ok&&r.status!==409){const e=new Error(d.error||'Request failed');e.status=r.status;throw e}if(r.status===409&&d.offset===undefined)throw new Error(d.error||'Conflict');return d}function link(f,preview=false){return '/file/'+f.id+'?key='+encodeURIComponent(key)+(preview?'&preview=1':'')}async function copy(t){try{if(navigator.clipboard){await navigator.clipboard.writeText(t);toast('Copied');return}}catch(e){}const a=el('textarea');a.value=t;document.body.append(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();if(ok)toast('Copied');else window.prompt('Copy this text:',t)}
-function render(){if(!state)return;const pc=state.role==='pc';$('pair').hidden=!pc;$('sendlabel').textContent=pc?'Send from PC to phone.':'Send from phone to PC.';$('url').textContent=state.url;$('folder').textContent=state.folder;if(pc&&state.qr&&$('qr').dataset.url!==state.url){$('qr').innerHTML=state.qr;$('qr').dataset.url=state.url}const fs=state.files.filter(f=>(f.from===state.role)===(tab==='out')&&f.name.toLowerCase().includes($('search').value.toLowerCase()));$('zip').hidden=tab!=='in'||!state.files.some(f=>f.from!==state.role);$('zip').href='/zip?key='+encodeURIComponent(key);const sig=JSON.stringify([tab,fs]);if(sig!==signature){signature=sig;$('history').replaceChildren();if(!fs.length)$('history').append(el('div','No files here yet.','empty'));for(const f of fs){const row=el('div',undefined,'entry');row.append(el('div',f.name,'name'),el('div',size(f.size)+' · '+new Date(f.time*1000).toLocaleString()+(f.relative?' · '+f.relative:''),'meta'));const a=el('a','Download','btn');a.href=link(f);a.download=f.name;const actions=el('div',undefined,'actions');actions.append(a);const ext=f.name.split('.').pop().toLowerCase();const tag=/^(png|jpe?g|gif|webp)$/.test(ext)?'img':/^(mp3|flac|wav|ogg)$/.test(ext)?'audio':/^(mp4|webm)$/.test(ext)?'video':'';if(tag)actions.append(btn('Preview',()=>{const old=row.querySelector('.preview');if(old){old.remove();return}const x=el(tag,undefined,'preview');x.src=link(f,true);if(tag!=='img')x.controls=true;else x.alt=f.name;row.append(x)}));row.append(actions);$('history').append(row)}}const ns=JSON.stringify(state.notes);if(ns!==notesSig){notesSig=ns;$('notes').replaceChildren();for(const n of state.notes){const row=el('div',undefined,'entry');row.append(el('div',(n.from===state.role?'You':'Other device')+' · '+new Date(n.time*1000).toLocaleString(),'meta'),el('div',n.text,'note'),btn('Copy',()=>copy(n.text)));$('notes').append(row)}}}
+const tried=new Set();let lastAuto=0,auto=true;try{auto=sessionStorage.getItem('relayAuto')!=='off'}catch(e){}function liveLink(f){return '/live/'+f.id+'?key='+encodeURIComponent(key)}function receive(f){tried.add(f.id);lastAuto=Date.now();const a=el('a');a.href=liveLink(f);a.download=f.name;document.body.append(a);a.click();a.remove()}function renderLive(){const pc=state.role==='pc',all=state.live||[];$('autoarea').hidden=pc;$('auto').textContent='Auto receive: '+(auto?'on':'off');$('auto').setAttribute('aria-pressed',String(auto));$('live').replaceChildren();const recent=all.filter(f=>f.from==='pc'&&f.status==='sent').slice(-3);const visible=all.filter(f=>!f.cancelled&&(f.from==='pc'?f.status!=='sent'||recent.includes(f):!f.ready));if(!visible.length)$('live').append(el('div','No active transfers.','empty'));for(const f of visible){const row=el('div',undefined,'entry'),out=f.from===state.role;let bytes=f.from==='pc'?f.sent:f.offset;let message=f.from==='pc'?(f.status==='receiving'?(pc?'Sending to phone':'Receiving'):(f.status==='sent'?'Delivered to phone browser':f.status==='interrupted'||f.status==='partial'?'Interrupted — retry':tried.has(f.id)&&!pc?'Waiting for browser download':'Waiting for phone')):(out?'Sending':'Receiving on PC');if(f.from==='pc'&&f.status==='receiving'&&f.sent>=f.offset&&!f.ready)message='Waiting for sender data';row.append(el('div',f.name,'name'),el('div',message+' · '+size(bytes)+' / '+size(f.size)+(f.rate?' · '+size(f.rate)+'/s · '+Math.ceil(Math.max(0,f.size-bytes)/f.rate)+'s left':''),'meta'));const bar=el('div',undefined,'bar'),fill=el('i');fill.style.width=(f.size?Math.min(100,bytes/f.size*100):f.ready?100:0)+'%';bar.append(fill);row.append(bar);if(!pc&&f.from==='pc'&&!['receiving','sent'].includes(f.status))row.append(btn('Receive now',()=>receive(f)));$('live').append(row)}if(!pc&&auto&&!all.some(f=>f.from==='pc'&&f.status==='receiving')&&Date.now()-lastAuto>1800){const next=all.find(f=>f.from==='pc'&&!f.cancelled&&f.status==='waiting'&&!tried.has(f.id));if(next)receive(next)}}$('auto').onclick=()=>{auto=!auto;try{sessionStorage.setItem('relayAuto',auto?'on':'off')}catch(e){}if(auto&&state){const f=state.live.find(x=>x.from==='pc'&&!x.cancelled&&x.status==='waiting');if(f)receive(f)}if(state)renderLive()};
+function render(){if(!state)return;renderLive();const pc=state.role==='pc';$('pair').hidden=!pc;$('sendlabel').textContent=pc?'Send from PC to phone.':'Send from phone to PC.';$('url').textContent=state.url;$('folder').textContent=state.folder;if(pc&&state.qr&&$('qr').dataset.url!==state.url){$('qr').innerHTML=state.qr;$('qr').dataset.url=state.url}const fs=state.files.filter(f=>(f.from===state.role)===(tab==='out')&&f.name.toLowerCase().includes($('search').value.toLowerCase()));$('zip').hidden=tab!=='in'||!state.files.some(f=>f.from!==state.role);$('zip').href='/zip?key='+encodeURIComponent(key);const sig=JSON.stringify([tab,fs]);if(sig!==signature){signature=sig;$('history').replaceChildren();if(!fs.length)$('history').append(el('div','No files here yet.','empty'));for(const f of fs){const row=el('div',undefined,'entry');row.append(el('div',f.name,'name'),el('div',size(f.size)+' · '+new Date(f.time*1000).toLocaleString()+(f.relative?' · '+f.relative:''),'meta'));const a=el('a','Download','btn');a.href=link(f);a.download=f.name;const actions=el('div',undefined,'actions');actions.append(a);const ext=f.name.split('.').pop().toLowerCase();const tag=/^(png|jpe?g|gif|webp)$/.test(ext)?'img':/^(mp3|flac|wav|ogg)$/.test(ext)?'audio':/^(mp4|webm)$/.test(ext)?'video':'';if(tag)actions.append(btn('Preview',()=>{const old=row.querySelector('.preview');if(old){old.remove();return}const x=el(tag,undefined,'preview');x.src=link(f,true);if(tag!=='img')x.controls=true;else x.alt=f.name;row.append(x)}));row.append(actions);$('history').append(row)}}const ns=JSON.stringify(state.notes);if(ns!==notesSig){notesSig=ns;$('notes').replaceChildren();for(const n of state.notes){const row=el('div',undefined,'entry');row.append(el('div',(n.from===state.role?'You':'Other device')+' · '+new Date(n.time*1000).toLocaleString(),'meta'),el('div',n.text,'note'),btn('Copy',()=>copy(n.text)));$('notes').append(row)}}}
 async function refresh(){if(polling||!key)return;polling=true;try{state=await api('/api/state');$('login').hidden=true;$('app').hidden=false;$('status').textContent=state.peer?'Other device online':'Local server online';$('status').className='tag online';render()}catch(e){$('status').textContent='Disconnected';$('status').className='tag';if(e.status===401){$('login').hidden=false;$('app').hidden=true;$('status').textContent='Pairing required'}}finally{polling=false}}$('connect').onclick=()=>{key=$('key').value.trim();try{sessionStorage.setItem('relayKey',key)}catch(e){}signature='';notesSig='';refresh()};$('copyurl').onclick=()=>copy(state.url);$('openfolder').onclick=()=>api('/api/open','POST').catch(e=>toast(e.message));$('in').onclick=()=>switchTab('in');$('out').onclick=()=>switchTab('out');function switchTab(t){tab=t;$('in').setAttribute('aria-pressed',t==='in');$('out').setAttribute('aria-pressed',t==='out');render()}$('search').oninput=render;$('choose').onclick=()=>$('files').click();$('choosefolder').onclick=()=>$('dirs').click();for(const id of ['files','dirs'])$(id).onchange=e=>{add(e.target.files);e.target.value=''};const drop=$('drop');drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');add(e.dataTransfer.files)};$('sendnote').onclick=async()=>{try{await api('/api/note','POST',{text:$('note').value});$('note').value='';refresh();toast('Text sent')}catch(e){toast(e.message)}};
-function add(files){for(const f of files){const j={file:f,offset:0,status:'Queued',pause:false,cancel:false};jobs.push(j);draw(j)}pump()}function draw(j){if(!j.row){j.row=el('div',undefined,'entry');j.label=el('div',j.file.name,'name');j.meta=el('div','','meta');const bar=el('div',undefined,'bar');j.fill=el('i');bar.append(j.fill);j.toggle=btn('Pause',()=>{j.pause=!j.pause;j.status=j.pause?'Paused':'Queued';draw(j);pump()});j.stop=btn('Cancel',async()=>{j.cancel=true;j.status='Cancelled';draw(j);if(j.id&&!j.busy)try{await api('/api/upload/'+j.id,'DELETE')}catch(e){toast('Cleanup pending until server restart')}});j.retry=btn('Retry',()=>{j.pause=false;j.status='Queued';draw(j);pump()});const a=el('div',undefined,'actions');a.append(j.toggle,j.stop,j.retry);j.row.append(j.label,j.meta,bar,a);$('queue').append(j.row)}const done=j.status==='Sent'||j.cancel;j.fill.style.width=(j.file.size?j.offset/j.file.size*100:j.status==='Sent'?100:0)+'%';j.meta.textContent=j.status+' · '+size(j.offset)+' / '+size(j.file.size)+(j.rate&&j.status==='Sending'?' · '+size(j.rate)+'/s · '+Math.ceil((j.file.size-j.offset)/j.rate)+'s left':'');j.toggle.textContent=j.pause?'Resume':'Pause';j.toggle.hidden=done||j.status.startsWith('Error');j.stop.hidden=done;j.retry.hidden=!j.status.startsWith('Error')}
-async function pump(){if(running)return;running=true;try{for(const j of jobs){if(j.pause||j.cancel||j.status!=='Queued')continue;j.busy=true;try{j.status='Sending';draw(j);if(!j.id){const d=await api('/api/start','POST',{name:j.file.name,size:j.file.size,relative:j.file.webkitRelativePath||''});j.id=d.id}else{try{j.offset=(await api('/api/upload/'+j.id)).offset}catch(e){if(e.status===404){j.id=null;j.offset=0;j.status='Queued';continue}throw e}}while(j.offset<j.file.size&&!j.pause&&!j.cancel){const before=j.offset,t=performance.now();const d=await api('/api/upload/'+j.id+'?offset='+before,'PUT',j.file.slice(before,before+chunk));j.offset=d.offset;j.rate=Math.max(0,j.offset-before)/Math.max(.001,(performance.now()-t)/1000);draw(j)}if(!j.pause&&!j.cancel){await api('/api/upload/'+j.id,'POST');j.status='Sent';refresh()}else if(j.pause&&!j.cancel)j.status='Paused'}catch(e){if(!j.cancel)j.status='Error: '+e.message}finally{j.busy=false;if(j.cancel&&j.id)try{await api('/api/upload/'+j.id,'DELETE')}catch(e){}draw(j)}}}finally{running=false;if(jobs.some(j=>!j.pause&&!j.cancel&&j.status==='Queued'))pump()}}if(key)refresh();else $('login').hidden=false;setInterval(refresh,2000);window.addEventListener('beforeunload',e=>{if(jobs.some(j=>!j.cancel&&j.status!=='Sent')){e.preventDefault();e.returnValue=''}});
+function add(files){for(const f of files){const j={file:f,offset:0,status:'Queued',pause:false,cancel:false};jobs.push(j);draw(j)}pump()}function draw(j){if(!j.row){j.row=el('div',undefined,'entry');j.label=el('div',j.file.name,'name');j.meta=el('div','','meta');const bar=el('div',undefined,'bar');j.fill=el('i');bar.append(j.fill);j.toggle=btn('Pause',()=>{j.pause=!j.pause;j.status=j.pause?'Paused':'Queued';draw(j);pump()});j.stop=btn('Cancel',async()=>{j.cancel=true;j.status='Cancelled';draw(j);if(j.id&&!j.busy)try{await api('/api/upload/'+j.id,'DELETE')}catch(e){toast('Cleanup pending until server restart')}});j.retry=btn('Retry',()=>{j.pause=false;j.status='Queued';draw(j);pump()});const a=el('div',undefined,'actions');a.append(j.toggle,j.stop,j.retry);j.row.append(j.label,j.meta,bar,a);$('queue').append(j.row)}const done=j.status==='Sent'||j.cancel;j.fill.style.width=(j.file.size?j.offset/j.file.size*100:j.status==='Sent'?100:0)+'%';j.meta.textContent=(state&&state.role==='pc'?(j.status==='Sending'?'Preparing on PC':j.status==='Sent'?'Ready / see live transfer':j.status):j.status)+' · '+size(j.offset)+' / '+size(j.file.size)+(j.rate&&j.status==='Sending'?' · '+size(j.rate)+'/s · '+Math.ceil((j.file.size-j.offset)/j.rate)+'s left':'');j.toggle.textContent=j.pause?'Resume':'Pause';j.toggle.hidden=done||j.status.startsWith('Error');j.stop.hidden=done;j.retry.hidden=!j.status.startsWith('Error')}
+async function pump(){if(running)return;running=true;try{for(const j of jobs){if(j.pause||j.cancel||j.status!=='Queued')continue;j.busy=true;try{j.status='Sending';draw(j);if(!j.id){const d=await api('/api/start','POST',{name:j.file.name,size:j.file.size,relative:j.file.webkitRelativePath||''});j.id=d.id}else{try{j.offset=(await api('/api/upload/'+j.id)).offset}catch(e){if(e.status===404){j.id=null;j.offset=0;j.status='Queued';continue}throw e}}while(j.offset<j.file.size&&!j.pause&&!j.cancel){const before=j.offset,t=performance.now();const d=await api('/api/upload/'+j.id+'?offset='+before,'PUT',j.file.slice(before,before+chunk));j.offset=d.offset;j.rate=Math.max(0,j.offset-before)/Math.max(.001,(performance.now()-t)/1000);draw(j)}if(!j.pause&&!j.cancel){await api('/api/upload/'+j.id,'POST');j.status='Sent';refresh()}else if(j.pause&&!j.cancel)j.status='Paused'}catch(e){if(!j.cancel)j.status='Error: '+e.message}finally{j.busy=false;if(j.cancel&&j.id)try{await api('/api/upload/'+j.id,'DELETE')}catch(e){}draw(j)}}}finally{running=false;if(jobs.some(j=>!j.pause&&!j.cancel&&j.status==='Queued'))pump()}}if(key)refresh();else $('login').hidden=false;setInterval(refresh,700);window.addEventListener('beforeunload',e=>{if(jobs.some(j=>!j.cancel&&j.status!=='Sent')){e.preventDefault();e.returnValue=''}});
 </script></body></html>'''
 
 
